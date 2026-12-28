@@ -1,4 +1,5 @@
 import pytest
+
 from telephony.protocol import parse_message, serialize_message
 
 
