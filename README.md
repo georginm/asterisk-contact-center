@@ -1,83 +1,42 @@
 # Asterisk Realtime Queue Platform
 
-A Dockerized VoIP support-queue platform built with Asterisk Realtime, PJSIP, MariaDB, ODBC and Docker Compose.
+Run a support queue with two SIP phones, inspect it from Python and trace a call from registration to pickup. This lab uses Asterisk 22, PJSIP, MariaDB, ODBC and Docker Compose.
 
-The current milestone provides a working local telephony environment with two SIP extensions, direct calls, dynamic queue login and a validated queued-call flow.
-
-The next milestone is a local Python client for the Asterisk Manager Interface (AMI). FastAPI will expose live queue operations. A separate Node.js and TypeScript service will later manage persistent Realtime configuration.
-
-## Current status
-
-### Implemented and validated
-
-- Asterisk 22.10.1 built from the official source release
-- MariaDB-backed Asterisk Realtime configuration
-- PJSIP endpoints, authentication objects and AORs
-- ODBC connectivity between Asterisk and MariaDB
-- Official Asterisk database migrations through Alembic
-- Realtime `support` queue
-- Agent extension `1001`
-- Caller extension `2001`
-- Direct calls between both extensions
-- Dynamic agent login and logout
-- Queued calls through extension `700`
-- Docker Compose orchestration
-- AMI restricted to host loopback
-
-## Planned application layer
+**Current implementation** — Dial `*45` from agent `1001`, call `700` from `2001`, then query `support` through the Asterisk Manager Interface (AMI). Asterisk's native `Queue()` selects the agent. The Python CLI reads a snapshot and exits.
 
 ```mermaid
-flowchart TD
-    Web["Future React dashboard"] --> Gateway["Future API Gateway"]
-    Gateway --> Python["Python / FastAPI"]
-    Gateway --> Node["Node.js / TypeScript"]
-    Node -->|SQL| DB[("MariaDB Realtime")]
-    Python <-->|AMI| PBX["Asterisk 22"]
-    PBX -->|ODBC| DB
-    Phones["Softphones 1001 and 2001"] <-->|SIP and RTP| PBX
+flowchart LR
+    Agent["Agent 1001"] <-->|SIP and RTP| PBX["Asterisk 22"]
+    Caller["Caller 2001"] <-->|SIP and RTP| PBX
+    Python["Python CLI on Linux"] -->|AMI over TCP 5038| PBX
+    PBX -->|Realtime via ODBC| DB[("MariaDB")]
+    Seed["One-shot migration"] --> DB
 ```
 
-Only the softphones, Asterisk and database are part of the current call flow. The first Python client will run on the Linux host and connect to `127.0.0.1:5038`. The dashboard and AWS services can follow independently.
+## Where to start
 
-For the complete architecture and technical decisions, see [docs/architecture.md](docs/architecture.md).
+| Goal | Guide |
+|---|---|
+| Run the three Compose services | [Start locally](#start-locally) |
+| Inspect a live queue or run tests | [Python AMI client](#python-ami-client) |
+| Trace a call | [Test the call flow](#test-the-call-flow) |
+| Diagnose registration, audio or database issues | [Infrastructure guide](infra/README.md) |
+| Review design decisions and failure modes | [System architecture](docs/architecture.md) |
 
 ## Repository structure
 
-```text
-.
-├── compose.yaml
-├── .env.example
-├── README.md
-├── docs/
-│   └── architecture.md
-└── infra/
-    ├── README.md
-    ├── asterisk/
-    │   ├── Dockerfile
-    │   ├── config/
-    │   └── scripts/
-    └── database/
-        └── seed.sql
-```
-
-Planned additions:
-
-```text
-apps/
-├── telephony-service/
-├── provisioning-service/
-└── web/
-
-.github/
-└── workflows/
-```
+- [compose.yaml](compose.yaml) defines MariaDB, the migration job and Asterisk.
+- [infra/](infra/) contains the image build, configuration templates and seed data.
+- [apps/telephony-service/](apps/telephony-service/) contains the Python protocol, TCP transport, AMI client and tests.
+- [docs/architecture.md](docs/architecture.md) separates the running system from the target design.
 
 ## Requirements
 
 - Linux or Ubuntu
 - Docker Engine
 - Docker Compose v2
-- Two SIP softphones
+- Two SIP softphones for voice tests
+- Python 3.12+ with venv for the CLI and pip 25.1+ for development dependency groups
 
 The current Asterisk container uses Docker host networking and is therefore optimized for Linux.
 
@@ -127,6 +86,31 @@ docker compose exec asterisk \
   asterisk -rx "queue show support"
 ```
 
+## Python AMI client
+
+From the repository root on the Linux host, with Asterisk running and AMI credentials matching your local `.env`, run the following. The CLI uses the standard library and prompts for missing credentials. Compose does not export its environment to your shell.
+
+```bash
+cd apps/telephony-service
+python3 -m venv .venv
+source .venv/bin/activate
+python -m telephony.client
+```
+
+A successful run prints `Ping: Pong`, a `Queue: support` line with the current waiting count and the number of members. Try it before and after agent login. Missing queue data is different from a queue with zero callers.
+
+Run the tests from the same service directory. They use mocks and a local TCP server, so a running PBX is optional for this step.
+
+```bash
+python -m pip install --group dev
+python -m pytest -q tests
+python -m ruff check .
+python -m ruff format --check .
+cd ../..
+```
+
+The remaining Compose commands assume the repository root.
+
 ## Softphone accounts
 
 Use the Docker host LAN IP as the SIP server.
@@ -136,12 +120,12 @@ Port: 5060
 Transport: UDP
 ```
 
-| Role | Extension | Development password |
-|---|---:|---|
-| Support agent | `1001` | `agent1001` |
-| Queue caller | `2001` | `caller2001` |
+| Role | Extension |
+|---|---:|
+| Support agent | `1001` |
+| Queue caller | `2001` |
 
-These credentials are defined in `infra/database/seed.sql` and are intended only for local development.
+Configure unique local SIP passwords in the development seed before initialization. Keep local values out of commits. Check the active database for an existing installation.
 
 ## Test the call flow
 
@@ -160,12 +144,7 @@ These credentials are defined in `infra/database/seed.sql` and are intended only
 5. Answer the call on extension `1001`.
 6. Dial `*46` from `1001` to leave the queue.
 
-The `*45` and `*46` routes are temporary infrastructure-test mechanisms. The planned application layer will use AMI actions such as:
-
-- `QueueAdd`
-- `QueueRemove`
-- `QueuePause`
-- `QueueStatus`
+Membership changes currently use the dialplan. Python sends `QueueStatus` with unsolicited events disabled. Queue writes and continuous monitoring are future work.
 
 ## Useful commands
 
@@ -228,31 +207,41 @@ Do not expose AMI or MariaDB directly to the internet.
 - [Complete system architecture](docs/architecture.md)
 - [Infrastructure setup and troubleshooting](infra/README.md)
 
+## Proposed architecture
+
+```mermaid
+flowchart TD
+    Phones["SIP phones"] <-->|REGISTER and SIP| K["Kamailio"]
+    K <-->|SIP| A["Asterisk A"]
+    K <-->|SIP| B["Asterisk B"]
+    A <-->|Request and reservation| D["Python ACD"]
+    B <-->|Request and reservation| D
+    D --> R[("MariaDB reservations")]
+    A -->|AMI| C["Python collectors"]
+    B -->|AMI| C
+    C --> Cache[("Redis queue views")]
+    API["Node.js API"] --> Cache
+    API --> Config[("MariaDB Realtime")]
+    A -->|ODBC| Config
+    B -->|ODBC| Config
+    API -->|WebSocket or SSE| UI["React dashboard"]
+```
+
+Kamailio will locate phones. The ACD will reserve an agent before the originating PBX dials. Redis will supply the dashboard with a recoverable view of each queue. The two MariaDB boxes represent separate data responsibilities and can share one database instance. The diagram omits RTP paths.
+
 ## Roadmap
 
-- [x] Dockerized MariaDB
-- [x] Dockerized Asterisk
-- [x] Official Asterisk Alembic migrations
-- [x] ODBC integration
-- [x] Realtime PJSIP endpoints
-- [x] Realtime support queue
-- [x] Softphone registration
-- [x] Direct extension calls
-- [x] Dynamic queue login and logout
-- [x] Queued-call flow
-- [ ] Build a Python AMI client and query the support queue
-- [ ] Test dynamic membership and pause commands
-- [ ] Expose queue operations through FastAPI
-- [ ] Add persistent event monitoring and reconnect handling
-- [ ] Implement Node.js and TypeScript provisioning routes
-- [ ] EventBridge telephony events
-- [ ] Event-processing Lambda
-- [ ] API Gateway HTTP API
-- [ ] API Gateway WebSocket API
-- [ ] React agent dashboard
-- [ ] Automated tests
-- [ ] AWS deployment
-- [ ] GitHub Actions CI/CD
+| Stage | Scope | Exit criteria |
+|---|---|---|
+| Implemented | Compose, Realtime, PJSIP, native queue and Python AMI client | Call 700 and compare the CLI snapshot with Asterisk |
+| 1 · Next | Local Kubernetes with separate Asterisk and Python Pods | The Python Job authenticates through internal DNS and reads the support queue |
+| 2 · Planned | External SIP and RTP in a controlled test network | Both phones register and a queued call has two-way audio and DTMF |
+| 3 · Planned | Kamailio registrar and two Asterisk instances | New calls avoid a drained PBX and reach the registered phone via the proxy |
+| 3B · Planned | Custom automatic call distributor (ACD) | Two concurrent calls competing for one agent produce one offer |
+| 4 · Planned | AMI event collectors, Redis, Node.js/TypeScript and React | The dashboard recovers from a lost AMI session without double counting |
+| 5 · Planned | CI, fault injection and load testing | Publish measured results, test conditions and failure limits |
+
+One queue and two extensions keep the example reproducible. Hundreds of concurrent agents and calls are a load-test target. No capacity benchmark or failover guarantee is claimed.
 
 ## Security notice
 

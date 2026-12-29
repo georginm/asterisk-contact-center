@@ -22,7 +22,7 @@ The current infrastructure provides:
 - Docker Compose orchestration
 - Official Asterisk database migrations through Alembic
 
-The first application milestone is a Python AMI client running on the Linux host. FastAPI will expose queue operations. Node.js and TypeScript will later handle provisioning. The React dashboard and AWS deployment are future work.
+The [Python CLI](../apps/telephony-service/telephony/client.py) queries the live queue from the Linux host. Sections 3 and 19 describe the running client. Sections 20–22 describe the proposed evolution. The [infrastructure guide](../infra/README.md) covers startup and diagnostics.
 
 ---
 
@@ -46,25 +46,40 @@ This project is intended as a technical demonstration. It is not yet a productio
 
 ## 3. High-level architecture
 
-The current Dockerized telephony foundation and the planned AWS application layer are shown below.
+### Current call and query paths
+
+```mermaid
+flowchart LR
+    Agent["Agent 1001"] <-->|SIP and RTP| PBX["Asterisk 22"]
+    Caller["Caller 2001"] <-->|SIP and RTP| PBX
+    Python["Python CLI on Linux"] -->|AMI over TCP 5038| PBX
+    PBX -->|Realtime via ODBC| DB[("MariaDB")]
+    Seed["One-shot migration"] --> DB
+```
+
+Asterisk owns call distribution. The CLI observes one queue per session and is outside the media path. Calls can continue when the CLI exits.
+
+### Target design (planned)
 
 ```mermaid
 flowchart TD
-    Web["Future React dashboard"] --> Gateway["Future API Gateway"]
-    Gateway --> Python["Python / FastAPI"]
-    Gateway --> Node["Node.js / TypeScript"]
-    Node -->|SQL| DB[("MariaDB Realtime")]
-    Python <-->|AMI| PBX["Asterisk 22"]
-    PBX -->|ODBC| DB
-    Phones["Softphones 1001 and 2001"] <-->|SIP and RTP| PBX
+    Phones["SIP phones"] <-->|REGISTER and SIP| K["Kamailio"]
+    K <-->|SIP| A["Asterisk A"]
+    K <-->|SIP| B["Asterisk B"]
+    A <-->|Request and reservation| D["Python ACD"]
+    B <-->|Request and reservation| D
+    D --> R[("MariaDB reservations")]
+    A -->|AMI| C["Python collectors"]
+    B -->|AMI| C
+    C --> Cache[("Redis queue views")]
+    API["Node.js API"] --> Cache
+    API --> Config[("MariaDB Realtime")]
+    A -->|ODBC| Config
+    B -->|ODBC| Config
+    API -->|WebSocket or SSE| UI["React dashboard"]
 ```
 
-The architecture deliberately separates:
-
-- Persistent telephony configuration
-- Live Asterisk control
-- Asynchronous event processing
-- Frontend communication
+The two database roles may use one MariaDB instance with separate tables. The diagram shows control and monitoring paths. RTP routing depends on the negotiated media addresses.
 
 ---
 
@@ -72,6 +87,11 @@ The architecture deliberately separates:
 
 ```text
 .
+├── apps/
+│   └── telephony-service/
+│       ├── pyproject.toml
+│       ├── telephony/  (protocol.py, transport.py, client.py)
+│       └── tests/
 ├── .env.example
 ├── compose.yaml
 ├── README.md
@@ -104,7 +124,6 @@ The planned monorepo structure will add independently deployable application com
 
 ```text
 apps/
-├── telephony-service/
 ├── provisioning-service/
 └── web/
 
@@ -364,14 +383,7 @@ The statements use `ON DUPLICATE KEY UPDATE`, allowing the seed to be executed m
 
 ### 8.3 Credentials
 
-Current local development credentials are:
-
-| Purpose | Extension | Password |
-|---|---:|---|
-| Support agent | `1001` | `agent1001` |
-| Queue caller | `2001` | `caller2001` |
-
-These are demonstration credentials and must not be reused in production.
+The seed provisions test accounts 1001 and 2001. Configure local credentials before starting the lab and keep private values out of source control.
 
 ---
 
@@ -424,7 +436,7 @@ The database defines configuration, while Asterisk maintains live state such as:
 - Dynamic queue memberships
 - Queue statistics
 
-Python will query Asterisk for live membership. Provisioning will leave dynamic logins out of the `queue_members` table. The initial workflow uses dynamic members only.
+Python queries Asterisk for live membership. Provisioning will leave dynamic logins out of the `queue_members` table. The initial workflow uses dynamic members only.
 
 ---
 
@@ -591,7 +603,7 @@ For extension `1001`:
 ```text
 auth_type = userpass
 username = 1001
-password = agent1001
+password = <local-sip-password>
 ```
 
 ### 11.4 AOR object
@@ -905,7 +917,7 @@ docker compose exec asterisk asterisk -rvvv
 
 [`infra/asterisk/config/manager.conf.template`](../infra/asterisk/config/manager.conf.template) configures AMI.
 
-AMI is the primary control and event interface between Asterisk and the planned application layer.
+AMI is the primary control and event interface between Asterisk and the Python client.
 
 ### 19.1 Current AMI listener
 
@@ -934,9 +946,17 @@ AMI_SECRET
 
 The Docker entrypoint renders the final `manager.conf` with `envsubst`.
 
-### 19.3 First local milestone
+### 19.3 Implemented Python CLI
 
-Run the Python client on the same Linux host as Asterisk. Use the existing loopback listener and environment variables. Start with Login, Ping, QueueStatus for `support` and Logoff. Match messages by ActionID and collect the response events through QueueStatusComplete. Report timeouts separately from an empty queue.
+Follow the [CLI quick start](../README.md#python-ami-client). The current implementation handles one action at a time.
+
+| Module | Contract |
+|---|---|
+| [protocol.py](../apps/telephony-service/telephony/protocol.py) | Parse fields at the first colon and serialize CRLF-delimited frames. A dictionary retains only the last value for duplicate keys. |
+| [transport.py](../apps/telephony-service/telephony/transport.py) | Read the greeting through one CRLF and messages through two. Retain unread bytes. The default buffer limit is 64 KiB including the delimiter. |
+| [client.py](../apps/telephony-service/telephony/client.py) | Validate the greeting, log in with Events off, check Pong and collect QueueStatus events for support through QueueStatusComplete. Log off on normal exit and close the socket on errors. |
+
+Each action gets a fresh ActionID for correlation. It provides no protection against repeated writes. An incomplete response, a missing queue and a complete snapshot with zero callers are three different outcomes. The CLI reports a missing QueueParams event but does not currently fail the process for that condition.
 
 Verify the results against `docker compose exec asterisk asterisk -rx "queue show support"`. Join from extension 1001 with `*45`, repeat the query, then leave with `*46` and confirm the member disappears.
 
@@ -958,96 +978,35 @@ A persistent session will consume agent and caller events, including QueueMember
 
 ---
 
-## 20. Planned application services
+## 20. Proposed call distribution
 
-| Component | Location | Responsibility |
-|---|---|---|
-| Python and FastAPI | `apps/telephony-service` | AMI actions, queue status and future event monitoring |
-| Node.js and TypeScript | `apps/provisioning-service` | Validate and persist extension and queue configuration |
-| React | `apps/web` | Present live state and submit authorized requests |
+### 20.1 Kamailio and Asterisk
 
-### 20.1 Provisioning routes
+Start with one logical queue, `support`, and two test extensions. Register phones at Kamailio. The registrar tracks contacts. Route new inbound calls to healthy PBXs and preserve in-dialog routing. Calls from a PBX to a registered phone must use contact lookup rather than loop back through inbound dispatch.
 
-Use `/provisioning/extensions` and `/provisioning/queues` for configuration CRUD. Keep live queries under `/queues` in Python. For example, changing the distribution strategy updates the queue definition through Node.js. Pausing an agent goes through Python.
+First keep one active owner of the queue. Drain it before maintenance, fence the old owner on failover and explicitly restore agent logins. Shared Realtime definitions do not migrate live channels, device state or queue positions. A second PBX can accept new calls without recovering existing media sessions.
 
-Create the corresponding `ps_aors`, `ps_auths` and `ps_endpoints` records in one transaction. Roll back all three if any write fails. Store queue definitions in `queues`. Verify when Asterisk picks up each change before promising immediate activation.
+### 20.2 One reservation per voice agent
 
-### 20.2 Optional cloud integration
+For active-active operation, introduce a Python automatic call distributor (ACD) as a module before extracting another service. The originating PBX keeps the caller while requesting an assignment. Integrate the dialplan with a synchronous allocation path before dialing. Keep the current native Queue() flow as a separate baseline. Never let two independent schedulers offer the same agent.
 
-API Gateway can route provisioning requests to Lambda and live operations to FastAPI over a private integration. EventBridge can forward normalized events to a Lambda consumer that maintains DynamoDB snapshots and pushes WebSocket updates. SQS remains an option if commands later need buffering. Local testing requires no AWS resources.
+1. Assign a stable call identity scoped to the originating PBX and an attempt ID for retries. Start with FIFO and the longest-idle eligible agent.
+2. Within one short MariaDB transaction, claim the waiting call and conditionally reserve an available agent. Enforce one live assignment per call and one voice slot per agent. Persist the attempt and reservation IDs together. A competing request must choose another agent or wait.
+3. Return the stored decision on a repeated attempt. The originating PBX must also guard against duplicate dialing. Release database locks before ringing.
+4. Track reserved, ringing, busy and wrap-up states. Release on confirmed rejection or abandonment only if the reservation still matches. Reconcile uncertain outcomes before reuse. A delayed release must never clear a newer reservation.
 
----
+**Acceptance test** — Inject two simultaneous calls through different PBXs targeting agent 1001. Verify exactly one offer. Repeat with a lost response, duplicate event, stale release and a terminated ACD replica. If allocation cannot be confirmed, do not dial.
 
-## 21. Planned frontend architecture
+## 21. Proposed event and dashboard architecture
 
-The React application will be added under:
+A continuous worker needs unsolicited AMI events enabled and a reader that separates events from action responses. Use one session per stable PBX identity. A balanced IP alone can connect both workers to the same PBX.
 
-```text
-apps/web
-```
+- **Initial read** — Buffer concurrent changes while collecting QueueStatus. Publish a complete per-PBX snapshot only after the matching completion event. Resolve overlaps by identity and re-query ambiguous changes.
+- **Live processing** — Apply joins, departures and pauses idempotently. Persist a timestamped, versioned Redis view before notifying subscribers. Reconnect with bounded backoff and jitter, then reconcile periodically.
+- **Presentation** — Node.js serves snapshots and pushes changes to React over WebSocket or SSE. Sum distinct waiting entries, deduplicate agents by business ID and keep queue positions local. Flag stale data and show a partial total if a PBX disconnects.
+- **Provisioning** — Node.js and TypeScript manage persistent Realtime configuration. Python handles live PBX commands. Redis is a derived view and cannot authorize a second offer.
 
-The planned frontend deployment is:
-
-```text
-React static build
-→ Amazon S3
-→ Amazon CloudFront
-```
-
-The application communicates through:
-
-- API Gateway HTTP APIs for queries and commands
-- API Gateway WebSocket APIs for live queue updates
-
-The first dashboard will display:
-
-### Agent information
-
-- Employee name
-- Extension
-- Registration status
-- Queue membership
-- Current state
-- Pause state
-- Calls answered
-- Login duration
-
-### Queue information
-
-- Queue name
-- Strategy
-- Waiting callers
-- Available agents
-- Busy agents
-- Paused agents
-- Longest waiting time
-
-### Waiting caller information
-
-- Caller ID
-- Queue position
-- Waiting duration
-- Current status
-
-### Actions
-
-- Log in
-- Log out
-- Pause
-- Resume
-
-The frontend must not:
-
-- Connect directly to AMI
-- Write directly to Asterisk Realtime tables
-- Depend on raw AMI event formats
-- Store telephony credentials in browser code
-
-The frontend uses normalized contracts shared through the monorepo.
-
----
-
-## 22. Networking and AWS deployment
+## 22. Networking and deployment
 
 ### 22.1 Local infrastructure ports
 
@@ -1061,55 +1020,13 @@ The frontend uses normalized contracts shared through the monorepo.
 
 For local testing, the phone and computer must be on the same local network.
 
-### 22.2 Planned AWS deployment
+### 22.2 Local Kubernetes target
 
-The initial AWS topology keeps stateful telephony workloads on EC2 and uses managed serverless services for the application layer:
+Use separate Pods for the PBX and a one-shot Python Job. Set up MariaDB storage, migrations, DNS, AMI access and readiness in [dependency order](../infra/README.md#kubernetes-migration-plan). Keep the existing Compose network unchanged. Test external SIP and RTP separately before adding a second PBX.
 
-```text
-AWS EC2
-├── Asterisk container
-├── MariaDB container for the first deployment
-├── Migration container
-└── Persistent Python telephony service
+### 22.3 Optional cloud deployment
 
-AWS managed services
-├── API Gateway HTTP API
-├── API Gateway WebSocket API
-├── Lambda microservices
-├── Optional SQS command queue
-├── EventBridge event bus
-├── DynamoDB
-├── S3
-└── CloudFront
-```
-
-The first AWS deployment may keep MariaDB on the same EC2 instance for speed and demonstration purposes.
-
-A later production evolution should move persistent database storage to RDS or another private managed database.
-
-### 22.3 Network boundaries
-
-- SIP and RTP reach Asterisk on EC2.
-- AMI remains bound to loopback and is accessed only by the local Python service.
-- MariaDB remains private.
-- Provisioning Lambda requires a private database endpoint reachable from its VPC. The local loopback mapping alone cannot serve Lambda.
-- EventBridge can deliver normalized events to Lambda consumers.
-- Public frontend traffic is served through HTTPS.
-- WebSocket clients connect only through API Gateway.
-- SSH access must be restricted to trusted addresses.
-
-### 22.4 Security groups
-
-The initial EC2 security group should expose only required traffic:
-
-| Traffic | Recommended exposure |
-|---|---|
-| SSH | Trusted administrator IP only |
-| SIP `5060/UDP` | Restricted test/client networks where possible |
-| RTP `10000-10100/UDP` | Restricted test/client networks where possible |
-| AMI `5038/TCP` | Not publicly exposed |
-| MariaDB | Not publicly exposed |
-| Web application | Through CloudFront and API Gateway |
+EC2, RDS, API Gateway, Lambda, EventBridge, SQS, DynamoDB and CloudFront remain deployment options. No AWS account is required. If selected, map each service to an existing responsibility and define a single owner for each projection.
 
 ---
 
@@ -1137,7 +1054,7 @@ Only `.env.example` should be public.
 
 ### 24.1 Monorepo
 
-The project uses a monorepo because the Lambda functions, Python telephony service, frontend, shared contracts, Asterisk configuration, database initialization and deployment pipeline are parts of one product.
+The repository keeps the Python client, telephony configuration and database initialization together so that interface changes can be reviewed alongside the call flow.
 
 Benefits include:
 
@@ -1191,119 +1108,37 @@ A fully database-backed dialplan is not required for the current use case.
 
 ### 24.5 AMI for application control
 
-AMI is used for:
+AMI supplies live queue snapshots today. Future commands and event collection must preserve the distinction between desired state, confirmed PBX state and a cached view. Use explicit pause state rather than a toggle. After a timeout, reconcile before retrying and discard stale requests.
 
-- Queue membership management
-- Queue status
-- Agent state
-- Queue and call events
+### 24.6 Separate routing from allocation
 
-ARI is not currently required because the project does not need low-level media, bridge or playback control.
-
-### 24.6 Deployment model
-
-Python can keep an AMI session open beside Asterisk. Stateless provisioning and event processing can run in Lambda if the project moves to AWS.
-
-### 24.7 Direct commands first
-
-FastAPI will send validated commands directly to Asterisk. Add asynchronous delivery only if clients can track pending commands and the service can reconcile duplicates.
-
-### 24.8 EventBridge for telephony events
-
-The Python telephony service publishes normalized domain events to EventBridge.
-
-Benefits:
-
-- Multiple independent event consumers
-- Loose coupling
-- Event filtering
-- Future analytics and audit consumers
-- Easier extension of the architecture
-
-### 24.9 DynamoDB for derived state
-
-DynamoDB is planned for:
-
-- Current queue snapshots
-- Agent-state projections
-- WebSocket connection metadata
-- Idempotency records
-
-MariaDB remains the source of truth for Asterisk Realtime configuration.
-
-### 24.10 Initial EC2 co-location
-
-The first AWS deployment keeps Asterisk, MariaDB and the Python telephony service on one EC2 host.
-
-This is a deliberate MVP trade-off:
-
-- Faster deployment
-- Simpler private connectivity
-- Lower operational complexity
-- Clear future path to RDS and additional service isolation
-
----
+Kamailio locates a phone, the ACD authorizes an offer and Asterisk handles channels. A Redis update after an AMI event is too late to prevent competing offers. Keep the reservation decision on the synchronous path.
 
 ## 25. Current limitations
 
-The current version has the following limitations:
-
-- No Lambda microservices yet
-- No Python telephony service yet
-- No API Gateway HTTP API yet
-- No API Gateway WebSocket API yet
-- No SQS command flow yet
-- No EventBridge event flow yet
-- No DynamoDB queue projections yet
-- No React dashboard yet
-- No application authentication
-- No authorization model
-- No historical call reporting
-- No CDR application database
-- No TLS for SIP
-- No SRTP media encryption
-- Demo SIP credentials are stored in `seed.sql`
-- AMI permissions are broad for development
-- The generic `_XXXX` dialplan pattern accepts any four-digit destination
-- Any registered extension can use `*45` and `*46`
-- Queue login is currently controlled from the softphone
-- The migration connection URL requires careful handling of special characters
-- Asterisk is compiled from source, making clean image builds slower
-- The local setup is optimized for Linux because of host networking
-- The system has not yet been deployed to AWS
+- One Linux host and one PBX. The CLI connects to loopback and exits after one query.
+- No Kubernetes deployment, SIP proxy, shared ACD, Redis worker, HTTP service, dashboard or automated deployment pipeline yet.
+- No application authorization, historical reporting, SIP TLS or SRTP in the demo.
+- Demo SIP passwords in the seed. Restrict the lab network and scope AMI permissions before wider use.
+- The four-digit dialplan and queue login codes are intended for trusted lab users.
+- No measured capacity target has been met yet.
 
 ---
 
 ## 26. Production evolution
 
-A production version should consider:
+### Capacity and resilience experiments
 
-- RDS or a dedicated private MariaDB instance
-- AWS Secrets Manager or Systems Manager Parameter Store
-- Private subnets and VPC endpoints where appropriate
-- SIP TLS
-- SRTP
-- Strong generated SIP credentials
-- Restricted AMI permissions
-- Private networking for AMI and database traffic
-- CloudFront and HTTPS
-- Cognito or another identity provider
-- Role-based authorization
-- Audit logs
-- CDR and queue event persistence
-- SQS dead-letter queues
-- EventBridge archive or replay strategy
-- Lambda idempotency controls
-- DynamoDB backup and point-in-time recovery
-- CloudWatch logs, metrics, alarms and tracing
-- Backup and disaster recovery
-- Rate limiting
-- Input validation
-- Multiple queues and agents
-- Infrastructure as code
-- Automated deployment rollback
-- Separate development, staging and production environments
-- High availability for the telephony layer
+Use synthetic traffic in an isolated environment. Start at 10, 50, 100 and 200 simulated agents, then increase only when observed limits allow. Measure concurrent calls separately from arrivals per second. Record hardware, codec, transcoding, recording, duration and ramp profile.
+
+| Experiment | Evidence to collect |
+|---|---|
+| Allocation under contention | p95 reservation latency, duplicate offers, lock waits and rejection rate |
+| End-to-end SIP and RTP | Setup delay, concurrent established calls, audio loss, jitter, CPU and memory |
+| Drain and abrupt failure | New call success, interrupted calls, recovery time and agent state after recovery |
+| Dashboard disconnect | Snapshot age, partial results and time to convergence |
+
+Before any production use, plan TLS and SRTP, restricted access, credential rotation, authorization, auditing, backups, observability and redundancy for the proxy, database and distributor. A single-node kind cluster cannot demonstrate host-level availability.
 
 ---
 
@@ -1402,36 +1237,16 @@ The following behavior has been manually validated:
 
 ---
 
+The [Python tests](../apps/telephony-service/tests/) exercise framing, validation, error handling and a simulated AMI server over TCP. Run the live check in section 19 separately.
+
 ## 29. Roadmap
 
-- [x] Dockerized MariaDB
-- [x] Dockerized Asterisk
-- [x] Official Asterisk Alembic migrations
-- [x] ODBC connection
-- [x] Realtime PJSIP endpoints
-- [x] Realtime support queue
-- [x] Softphone registration
-- [x] Direct extension calls
-- [x] Dynamic queue login and logout
-- [x] Queued call flow
-- [ ] Build a Python AMI client and query the support queue
-- [ ] Test dynamic membership and pause commands
-- [ ] Expose queue operations through FastAPI
-- [ ] Add persistent event monitoring and reconnect handling
-- [ ] Implement Node.js and TypeScript provisioning routes
-
-- [ ] Normalize AMI events
-- [ ] Publish telephony events to EventBridge
-- [ ] Implement Event Processor Lambda
-- [ ] Store queue projections in DynamoDB
-- [ ] Add API Gateway HTTP API
-- [ ] Add API Gateway WebSocket API
-- [ ] Implement WebSocket connection handlers
-- [ ] Build React agent dashboard
-- [ ] Add application authentication and authorization
-- [ ] Add automated tests
-- [ ] Add AWS infrastructure as code
-- [ ] Deploy Asterisk and Python telephony service to AWS EC2
-- [ ] Deploy React to S3 and CloudFront
-- [ ] Add GitHub Actions CI
-- [ ] Add GitHub Actions deployment workflows
+| Stage | Scope | Exit criteria |
+|---|---|---|
+| Implemented | Compose, Realtime, PJSIP, native queue and Python AMI client | Call 700 and compare the CLI snapshot with Asterisk |
+| 1 · Next | Local Kubernetes with separate Asterisk and Python Pods | The Python Job authenticates through internal DNS and reads the support queue |
+| 2 · Planned | External SIP and RTP in a controlled test network | Both phones register and a queued call has two-way audio and DTMF |
+| 3 · Planned | Kamailio registrar and two Asterisk instances | New calls avoid a drained PBX and reach the registered phone via the proxy |
+| 3B · Planned | Custom automatic call distributor (ACD) | Two concurrent calls competing for one agent produce one offer |
+| 4 · Planned | AMI event collectors, Redis, Node.js/TypeScript and React | The dashboard recovers from a lost AMI session without double counting |
+| 5 · Planned | CI, fault injection and load testing | Publish measured results, test conditions and failure limits |
